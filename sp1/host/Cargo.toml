@@ -1,0 +1,23 @@
+[package]
+name = "sp1-genguard-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sp1-sdk.workspace = true
+sp1-genguard-guest = { path = "../guest" }
+sha2 = "0.10"
+
+[build-dependencies]
+sp1-build = "5.2.3"
+
+[features]
+default = ["cuda"]
+cuda = []

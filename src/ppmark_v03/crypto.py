@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import random
+from pathlib import Path
 from typing import List, Sequence
+
+from .pallas_poseidon import PALLAS_MODULUS
 
 FIELD_MODULUS = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 
@@ -13,9 +17,31 @@ class PoseidonUnavailableError(RuntimeError):
     """Raised when poseidon bindings are not installed."""
 
 
+def _run_poseidon_debug_bn254(inputs: Sequence[int]) -> int:
+    """Compute BN254 Poseidon hash via the Rust helper binary to match the circuit."""
+    if len(inputs) != 3:
+        raise ValueError("poseidon_debug_bn254 expects exactly three inputs")
+    root = Path(__file__).resolve().parents[2]
+    binary = root / "halo2_prover" / "target" / "release" / "poseidon_debug"
+    if not binary.exists():
+        raise PoseidonUnavailableError(f"poseidon_debug binary not found: {binary}")
+    args = [str(binary)] + [hex(v) for v in inputs]
+    proc = subprocess.run(args, capture_output=True, text=True, check=True)
+    for line in proc.stdout.splitlines():
+        if line.startswith("result=0x"):
+            return int(line.split("=", 1)[1], 16)
+    raise RuntimeError("poseidon_debug output missing result line")
+
+
 def hash_prompt_to_field(prompt: str) -> int:
     digest = hashlib.sha256(prompt.encode("utf-8")).digest()
     return int.from_bytes(digest, "big") % FIELD_MODULUS
+
+
+def hash_prompt_to_pallas_field(prompt: str) -> int:
+    """Hash prompt into the Pallas base field."""
+    digest = hashlib.sha256(prompt.encode("utf-8")).digest()
+    return int.from_bytes(digest, "big") % PALLAS_MODULUS
 
 
 def poseidon_hash_elements(elements: Sequence[int]) -> int:
@@ -36,6 +62,22 @@ def poseidon_hash_elements(elements: Sequence[int]) -> int:
     return acc % FIELD_MODULUS
 
 
+def poseidon_hash_elements_pallas(elements: Sequence[int]) -> int:
+    """Pallas-compatible Poseidon hash using poseidon_py parameters."""
+    from .pallas_poseidon import poseidon_hash_pallas
+
+    if not elements:
+        raise ValueError("poseidon_hash_elements_pallas requires a non-empty sequence")
+    return poseidon_hash_pallas(elements)
+
+
+def poseidon_hash_elements_bn254_halo2(elements: Sequence[int]) -> int:
+    """BN254 Poseidon hash aligned with the Halo2 circuit (ConstantLength<3>, rate=2)."""
+    if len(elements) != 3:
+        raise ValueError("poseidon_hash_elements_bn254_halo2 requires exactly 3 inputs")
+    return _run_poseidon_debug_bn254([e % FIELD_MODULUS for e in elements])
+
+
 def poseidon_hash_bytes(payload: bytes) -> bytes:
     ints = [int.from_bytes(payload[i : i + 31], "big") % FIELD_MODULUS for i in range(0, len(payload), 31)]
     digest = poseidon_hash_elements(ints)
@@ -43,12 +85,13 @@ def poseidon_hash_bytes(payload: bytes) -> bytes:
 
 
 def bind_payload(prompt: str, seed: bytes, secret: bytes) -> int:
+    """BN254 binding that matches the Halo2 Poseidon gadget."""
     if not seed or not secret:
         raise ValueError("Seed and secret must be non-empty")
     h_p = hash_prompt_to_field(prompt)
     seed_field = int.from_bytes(seed, "big") % FIELD_MODULUS
     secret_field = int.from_bytes(secret, "big") % FIELD_MODULUS
-    return poseidon_hash_elements([h_p, seed_field, secret_field])
+    return poseidon_hash_elements_bn254_halo2([h_p, seed_field, secret_field])
 
 
 def shuffle_seeded_indices(length: int, key_material: bytes, sample_count: int) -> List[int]:

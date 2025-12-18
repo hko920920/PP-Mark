@@ -10,8 +10,10 @@ from typing import Any, Dict, Tuple
 
 @dataclass(slots=True)
 class ImageConfig:
-    resolution: Tuple[int, int] = (1080, 1080)
+    resolution: Tuple[int, int] = (1080, 1080)  # latent grid (W, H)
+    pixel_resolution: Tuple[int, int] | None = None  # optional pixel-space resolution (W, H)
     sample_rate: float = 0.01
+    sample_count_value: int | None = None  # override sample count; when None, fall back to sample_rate
     alpha: float = 2.0
 
     @property
@@ -27,7 +29,33 @@ class ImageConfig:
         return self.width * self.height
 
     def sample_count(self) -> int:
+        if self.sample_count_value is not None:
+            return max(1, int(self.sample_count_value))
         return max(1, round(self.total_pixels * self.sample_rate))
+
+    @property
+    def pixel_width(self) -> int:
+        return (self.pixel_resolution or self.resolution)[0]
+
+    @property
+    def pixel_height(self) -> int:
+        return (self.pixel_resolution or self.resolution)[1]
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "ImageConfig":
+        res = tuple(raw.get("resolution", cls().resolution))
+        pixel_res = raw.get("pixel_resolution")
+        pixel_res = tuple(pixel_res) if pixel_res else None
+        sample_rate = raw.get("sample_rate", cls().sample_rate)
+        sample_count_value = raw.get("sample_count", raw.get("sample_count_value"))
+        alpha = raw.get("alpha", cls().alpha)
+        return cls(
+            resolution=res,
+            pixel_resolution=pixel_res,
+            sample_rate=sample_rate,
+            sample_count_value=sample_count_value,
+            alpha=alpha,
+        )
 
 
 @dataclass(slots=True)
@@ -38,11 +66,14 @@ class ModelConfig:
 
 @dataclass(slots=True)
 class ZKConfig:
-    backend: str = "halo2-kzg"
+    backend: str = "sp1"
     batch_time_min: int = 10
     sample_backend: str = "poseidon"
+    k: int = 10
     prover_cmd: str | None = None
     verifier_cmd: str | None = None
+    vk_path: str | None = None
+    vk_registry: Dict[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -68,6 +99,11 @@ class GlobalConfig:
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
         payload["tables"]["inverse_cdf_path"] = str(self.tables.inverse_cdf_path)
+        # Rename the sample count override field for clarity in serialized configs.
+        if "image" in payload:
+            img = payload["image"]
+            if "sample_count_value" in img:
+                img["sample_count"] = img.pop("sample_count_value")
         return payload
 
     def dump(self, path: Path) -> None:
@@ -79,7 +115,7 @@ class GlobalConfig:
     def from_dict(cls, raw: Dict[str, Any]) -> "GlobalConfig":
         table_cfg = TableConfig(Path(raw.get("tables", {}).get("inverse_cdf_path", TableConfig().inverse_cdf_path)))
         return cls(
-            image=ImageConfig(**raw.get("image", {})),
+            image=ImageConfig.from_dict(raw.get("image", {})),
             model=ModelConfig(**raw.get("model", {})),
             zk=ZKConfig(**raw.get("zk", {})),
             watermark=WatermarkConfig(**raw.get("watermark", {})),

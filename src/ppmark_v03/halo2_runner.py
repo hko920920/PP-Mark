@@ -24,12 +24,19 @@ class Halo2Paths:
 
 
 def _serialize_public_inputs(public_inputs: PublicInputs, sample_count: int) -> Dict[str, str | int]:
-    return {
+    payload = {
         "prompt_hash": hex(public_inputs.prompt_hash),
         "binding": hex(public_inputs.binding),
-        "sample_merkle_root": public_inputs.sample_merkle_root.hex(),
+        "sample_merkle_root": "0x" + public_inputs.sample_merkle_root.hex(),
         "sample_count": sample_count,
     }
+    if public_inputs.alpha is not None:
+        payload["alpha"] = hex(public_inputs.alpha)
+    if public_inputs.codeword_hash is not None:
+        payload["codeword_hash"] = public_inputs.codeword_hash.hex()
+    if public_inputs.sample_merkle_depth is not None:
+        payload["sample_merkle_depth"] = public_inputs.sample_merkle_depth
+    return payload
 
 
 def _serialize_observation(obs: SampleObservation) -> Dict[str, float | int]:
@@ -42,16 +49,32 @@ def _serialize_observation(obs: SampleObservation) -> Dict[str, float | int]:
 
 
 def _serialize_witness(witness: Witness) -> Dict[str, object]:
-    return {
+    payload: Dict[str, object] = {
         "secret_key": witness.secret_key.hex(),
         "seed": witness.seed.hex(),
         "codeword": witness.codeword.hex(),
         "sample_observations": [_serialize_observation(obs) for obs in witness.sample_observations],
     }
+    if witness.gaussian_fixed is not None:
+        payload["gaussian_fixed"] = [str(x) for x in witness.gaussian_fixed]
+    if witness.combined_fixed is not None:
+        payload["combined_fixed"] = [str(x) for x in witness.combined_fixed]
+    if witness.bits is not None:
+        payload["bits"] = witness.bits
+    if witness.alpha_fixed is not None:
+        payload["alpha_fixed"] = str(witness.alpha_fixed)
+    if witness.sample_merkle_paths is not None:
+        payload["sample_merkle_paths"] = [
+            ["0x" + chunk.hex() for chunk in path] for path in witness.sample_merkle_paths
+        ]
+    if witness.alpha_fixed is not None:
+        payload["alpha_fixed"] = str(witness.alpha_fixed)
+    return payload
 
 
 def prepare_prover_package(package: Halo2Package, sample_set: SampleSet, output_dir: Path) -> Halo2Paths:
     output_dir.mkdir(parents=True, exist_ok=True)
+    package.witness.require_fixed()
     public_path = output_dir / "public_inputs.json"
     witness_path = output_dir / "witness.json"
     proof_path = package.proof_path or (output_dir / "proof.bin")
@@ -72,15 +95,19 @@ def _run_command(cmd: str, env: Dict[str, str]) -> None:
     subprocess.run(args, check=True, env=env)
 
 
-def run_halo2_prover(paths: Halo2Paths, zk_config: ZKConfig) -> None:
+def run_halo2_prover(paths: Halo2Paths, zk_config: ZKConfig) -> float:
+    start = time.time()
     env = os.environ.copy()
     env.update(
         {
+            "HALO2_MODE": "prove",
             "HALO2_PUBLIC": str(paths.public),
             "HALO2_WITNESS": str(paths.witness),
             "HALO2_PROOF": str(paths.proof),
         }
     )
+    if zk_config.k:
+        env["HALO2_K"] = str(zk_config.k)
     if zk_config.prover_cmd:
         _run_command(zk_config.prover_cmd, env)
     else:
@@ -88,18 +115,27 @@ def run_halo2_prover(paths: Halo2Paths, zk_config: ZKConfig) -> None:
         with paths.proof.open("wb") as handle:
             handle.write(b"HALO2_STUB")
             handle.write(int(time.time()).to_bytes(8, "big", signed=False))
+    elapsed = time.time() - start
+    print(f"[halo2] prover elapsed: {elapsed:.3f}s")
+    return elapsed
 
 
-def verify_halo2_proof(paths: Halo2Paths, zk_config: ZKConfig) -> None:
+def verify_halo2_proof(paths: Halo2Paths, zk_config: ZKConfig) -> float:
+    start = time.time()
     env = os.environ.copy()
     env.update(
         {
+            "HALO2_MODE": "verify",
             "HALO2_PUBLIC": str(paths.public),
             "HALO2_PROOF": str(paths.proof),
         }
     )
+    if zk_config.k:
+        env["HALO2_K"] = str(zk_config.k)
     if zk_config.verifier_cmd:
         _run_command(zk_config.verifier_cmd, env)
-    else:
-        if not paths.proof.exists():
-            raise FileNotFoundError(f"Proof file missing: {paths.proof}")
+    elif not paths.proof.exists():
+        raise FileNotFoundError(f"Proof file missing: {paths.proof}")
+    elapsed = time.time() - start
+    print(f"[halo2] verifier elapsed: {elapsed:.3f}s")
+    return elapsed

@@ -5,3 +5,6 @@ pywavelets>=1.6
 scipy>=1.11
 typer>=0.12
 rich>=13.7
+reedsolo>=1.7.0
+poseidon-py>=0.1.4
+py-ecc>=7.0.0

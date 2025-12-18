@@ -4,39 +4,56 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use halo2_gadgets::poseidon::{
+use ff::PrimeField;
+use halo2_backend::plonk::verifier::verify_proof_with_strategy;
+use halo2_backend::poly::kzg::strategy::SingleStrategy;
+use halo2_frontend::plonk::Error as ErrorFront;
+use halo2_poseidon::poseidon::{
     Hash as PoseidonHash, Pow5Chip, Pow5Config,
-    primitives::{self as poseidon, ConstantLength, P128Pow5T3},
+    primitives::{ConstantLength, Hash as PoseidonHashNative},
 };
 use halo2_proofs::plonk::Advice;
 use halo2_proofs::{
+    SerdeFormat,
     circuit::{Layouter, SimpleFloorPlanner, Value},
     dev::MockProver,
-    pasta::{EqAffine, Fp, group::ff::PrimeField},
-    plonk::{
-        Circuit, Column, ConstraintSystem, Error, Instance, SingleVerifier, create_proof,
-        keygen_pk, keygen_vk, verify_proof,
+    halo2curves::bn256::{Bn256, Fr, G1Affine},
+    plonk::{Circuit, Column, ConstraintSystem, Instance, create_proof, keygen_pk, keygen_vk},
+    poly::kzg::{
+        commitment::{KZGCommitmentScheme, ParamsKZG},
+        multiopen::{ProverGWC, VerifierGWC},
     },
-    poly::commitment::Params,
-    transcript::{Blake2bRead, Blake2bWrite, Challenge255},
+    transcript::{
+        Blake2bRead, Blake2bWrite, Challenge255, TranscriptReadBuffer, TranscriptWriterBuffer,
+    },
 };
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
+use halo2_prover::bn254_poseidon::Bn254Spec;
+
+type E = Bn256;
+type Curve = G1Affine;
+type PCS = KZGCommitmentScheme<E>;
+type Params = ParamsKZG<E>;
+type Prover<'a> = ProverGWC<'a, E>;
+type Verifier = VerifierGWC<E>;
+type Strategy = SingleStrategy<E>;
+
 #[derive(Clone, Debug)]
 struct WatermarkConfig {
-    poseidon: Pow5Config<Fp, 3, 2>,
+    poseidon: Pow5Config<Fr, 3, 2>,
     state_columns: [Column<Advice>; 3],
     public_commitment: Column<Instance>,
 }
 
 #[derive(Clone, Default)]
 struct WatermarkCircuit {
-    secret: Value<Fp>,
-    anchor: Value<Fp>,
+    secret: Value<Fr>,
+    anchor: Value<Fr>,
 }
 
-impl Circuit<Fp> for WatermarkCircuit {
+impl Circuit<Fr> for WatermarkCircuit {
     type Config = WatermarkConfig;
     type FloorPlanner = SimpleFloorPlanner;
 
@@ -47,7 +64,7 @@ impl Circuit<Fp> for WatermarkCircuit {
         }
     }
 
-    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+    fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
         let state: [Column<Advice>; 3] = (0..3)
             .map(|_| meta.advice_column())
             .collect::<Vec<_>>()
@@ -66,7 +83,7 @@ impl Circuit<Fp> for WatermarkCircuit {
             .unwrap();
         meta.enable_constant(rc_b[0]);
 
-        let poseidon = Pow5Chip::configure::<P128Pow5T3>(meta, state, partial_sbox, rc_a, rc_b);
+        let poseidon = Pow5Chip::configure::<Bn254Spec>(meta, state, partial_sbox, rc_a, rc_b);
 
         let instance = meta.instance_column();
         meta.enable_equality(instance);
@@ -84,8 +101,8 @@ impl Circuit<Fp> for WatermarkCircuit {
     fn synthesize(
         &self,
         config: Self::Config,
-        mut layouter: impl Layouter<Fp>,
-    ) -> Result<(), Error> {
+        mut layouter: impl Layouter<Fr>,
+    ) -> Result<(), ErrorFront> {
         let chip = Pow5Chip::construct(config.poseidon.clone());
         let message = layouter.assign_region(
             || "load inputs",
@@ -106,7 +123,7 @@ impl Circuit<Fp> for WatermarkCircuit {
             },
         )?;
 
-        let hasher = PoseidonHash::<_, _, P128Pow5T3, ConstantLength<2>, 3, 2>::init(
+        let hasher = PoseidonHash::<_, _, Bn254Spec, ConstantLength<2>, 3, 2>::init(
             chip,
             layouter.namespace(|| "init hasher"),
         )?;
@@ -131,21 +148,21 @@ struct PublicInputsFile {
     inputs: Vec<String>,
 }
 
-fn fp_to_hex(value: Fp) -> String {
+fn fp_to_hex(value: Fr) -> String {
     format!("0x{}", hex::encode(value.to_repr().as_ref()))
 }
 
-fn fp_from_hex(s: &str) -> Result<Fp, Box<dyn std::error::Error>> {
+fn fp_from_hex(s: &str) -> Result<Fr, Box<dyn std::error::Error>> {
     let trimmed = s.trim();
     let hex_str = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     let bytes = hex::decode(hex_str)?;
-    let mut repr = <Fp as PrimeField>::Repr::default();
+    let mut repr = <Fr as PrimeField>::Repr::default();
     let repr_bytes = repr.as_mut();
     if bytes.len() != repr_bytes.len() {
         return Err(format!("invalid field element length: {}", bytes.len()).into());
     }
     repr_bytes.copy_from_slice(&bytes);
-    Fp::from_repr(repr)
+    Fr::from_repr(repr)
         .into_option()
         .ok_or_else(|| "invalid field element representation".into())
 }
@@ -195,43 +212,46 @@ fn parse_cli() -> CliOptions {
 
 fn prove_and_persist(
     circuit: WatermarkCircuit,
-    public: Fp,
+    public: Fr,
     opts: CliOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let params: Params<EqAffine> = Params::new(opts.k);
-    let vk = keygen_vk(&params, &circuit)?;
-    let pk = keygen_pk(&params, vk.clone(), &circuit)?;
+    let params: Params = Params::setup(opts.k, OsRng);
+    let vk = keygen_vk(&params, &circuit)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
+    let pk = keygen_pk(&params, vk.clone(), &circuit)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
 
-    let instances = vec![vec![public]];
-    let instance_slices: Vec<&[Fp]> = instances.iter().map(|v| v.as_slice()).collect();
-    let instance_refs: Vec<&[&[Fp]]> = vec![instance_slices.as_slice()];
+    let instances: Vec<Vec<Vec<Fr>>> = vec![vec![vec![public]]];
 
-    let mut transcript = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(vec![]);
-    create_proof(
+    let mut transcript = Blake2bWrite::<Vec<u8>, Curve, Challenge255<Curve>>::init(Vec::new());
+    create_proof::<PCS, Prover<'_>, Challenge255<Curve>, _, _, _>(
         &params,
         &pk,
         &[circuit.clone()],
-        &instance_refs,
-        &mut OsRng,
+        &instances,
+        OsRng,
         &mut transcript,
-    )?;
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
     let proof = transcript.finalize();
 
-    let strategy = SingleVerifier::new(&params);
-    let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof[..]);
-    verify_proof(
-        &params,
+    let verifier_params = params.verifier_params();
+    let strategy = Strategy::new(&verifier_params);
+    let mut transcript = Blake2bRead::<_, Curve, Challenge255<Curve>>::init(&proof[..]);
+    verify_proof_with_strategy::<PCS, Verifier, Challenge255<Curve>, _, _>(
+        &verifier_params,
         pk.get_vk(),
         strategy,
-        &instance_refs,
+        &instances,
         &mut transcript,
-    )?;
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
 
     let out_dir = PathBuf::from("outputs");
     fs::create_dir_all(&out_dir)?;
 
     let mut params_writer = BufWriter::new(File::create(out_dir.join("params.bin"))?);
-    params.write(&mut params_writer)?;
+    params.write_custom(&mut params_writer, SerdeFormat::Processed)?;
 
     let mut proof_file = File::create(out_dir.join("proof.bin"))?;
     proof_file.write_all(&proof)?;
@@ -253,28 +273,35 @@ fn prove_and_persist(
 
 fn verify_from_dir(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut params_reader = BufReader::new(File::open(dir.join("params.bin"))?);
-    let params = Params::<EqAffine>::read(&mut params_reader)?;
+    let params: Params = Params::read_custom(&mut params_reader, SerdeFormat::Processed)?;
 
-    let vk = keygen_vk(&params, &WatermarkCircuit::default())?;
+    let vk = keygen_vk(&params, &WatermarkCircuit::default())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
 
     let mut proof_bytes = vec![];
     File::open(dir.join("proof.bin"))?.read_to_end(&mut proof_bytes)?;
 
     let public_file: PublicInputsFile =
         serde_json::from_reader(File::open(dir.join("public_inputs.json"))?)?;
-    let public_inputs: Vec<Fp> = public_file
+    let public_inputs: Vec<Fr> = public_file
         .inputs
         .iter()
         .map(|hex| fp_from_hex(hex))
         .collect::<Result<_, _>>()?;
 
-    let instances = vec![public_inputs];
-    let instance_refs: Vec<&[Fp]> = instances.iter().map(|v| v.as_slice()).collect();
-    let instance_refs_refs: Vec<&[&[Fp]]> = vec![instance_refs.as_slice()];
+    let instances: Vec<Vec<Vec<Fr>>> = vec![vec![public_inputs]];
 
-    let strategy = SingleVerifier::new(&params);
-    let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof_bytes[..]);
-    verify_proof(&params, &vk, strategy, &instance_refs_refs, &mut transcript)?;
+    let verifier_params = params.verifier_params();
+    let strategy = Strategy::new(&verifier_params);
+    let mut transcript = Blake2bRead::<_, Curve, Challenge255<Curve>>::init(&proof_bytes[..]);
+    verify_proof_with_strategy::<PCS, Verifier, Challenge255<Curve>, _, _>(
+        &verifier_params,
+        &vk,
+        strategy,
+        &instances,
+        &mut transcript,
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
     println!("Verification succeeded for {}", dir.display());
     Ok(())
 }
@@ -287,11 +314,11 @@ fn main() {
         return;
     }
 
-    let secret = Fp::from(opts.secret);
-    let anchor = Fp::from(opts.anchor);
+    let secret = Fr::from(opts.secret);
+    let anchor = Fr::from(opts.anchor);
 
     let public =
-        poseidon::Hash::<Fp, P128Pow5T3, ConstantLength<2>, 3, 2>::init().hash([secret, anchor]);
+        PoseidonHashNative::<Fr, Bn254Spec, ConstantLength<2>, 3, 2>::init().hash([secret, anchor]);
 
     let circuit = WatermarkCircuit {
         secret: Value::known(secret),
